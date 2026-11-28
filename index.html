@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Список задач</title>
+  <meta name="description" content="Минималистичный список задач с локальным сохранением в браузере.">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231B1A17'/%3E%3Cpath d='M9.5 16.5L14 21L22.5 11.5' fill='none' stroke='%23FDFCF9' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&family=Lora:wght@500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+  <script defer src="js/store.js"></script>
+  <script defer src="js/app.js"></script>
+</head>
+<body>
+  <div class="page-shell">
+    <main class="ledger" aria-labelledby="app-title">
+      <header class="ledger-header">
+        <div class="ledger-meta">
+          <time class="ledger-date" id="current-date" datetime="">Сегодня</time>
+          <span class="ledger-progress" id="task-progress" aria-live="polite">0 из 0 выполнено</span>
+        </div>
+        <h1 class="ledger-title" id="app-title">Список задач</h1>
+      </header>
+
+      <section class="composer-section" aria-label="Добавление задачи">
+        <form class="composer-form" id="task-form" novalidate>
+          <label class="sr-only" for="task-input">Текст новой задачи</label>
+          <input
+            class="composer-input"
+            id="task-input"
+            name="task"
+            type="text"
+            placeholder="Что нужно сделать?"
+            autocomplete="off"
+            maxlength="240"
+          >
+          <button class="composer-submit" type="submit">
+            <span>Добавить</span>
+          </button>
+        </form>
+        <p class="composer-hint" id="composer-error" role="status" aria-live="polite"></p>
+      </section>
+
+      <section class="controls-bar" id="controls-bar" aria-label="Фильтры и действия">
+        <div class="filter-tabs" role="tablist" aria-label="Фильтр задач">
+          <button
+            class="filter-tab is-active"
+            type="button"
+            role="tab"
+            aria-selected="true"
+            data-filter="all"
+          >
+            Все <span class="tab-count" data-count="all">0</span>
+          </button>
+          <button
+            class="filter-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-filter="active"
+          >
+            Активные <span class="tab-count" data-count="active">0</span>
+          </button>
+          <button
+            class="filter-tab"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            data-filter="completed"
+          >
+            Выполненные <span class="tab-count" data-count="completed">0</span>
+          </button>
+        </div>
+
+        <button
+          class="clear-completed-btn"
+          id="clear-completed-btn"
+          type="button"
+          hidden
+        >
+          Очистить выполненные
+        </button>
+      </section>
+
+      <section class="tasks-section" aria-label="Задачи">
+        <ul class="task-list" id="task-list"></ul>
+        <div class="empty-state" id="empty-state" hidden>
+          <p class="empty-title" id="empty-title">Список пока пуст</p>
+          <p class="empty-subtitle" id="empty-subtitle">Добавьте первую задачу выше — она сохранится автоматически.</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <span class="storage-indicator" aria-hidden="true"></span>
+      <span>Сохраняется локально в браузере</span>
+    </footer>
+  </div>
+</body>
+</html>
