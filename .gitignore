@@ -2,3 +2,8 @@
 Thumbs.db
 *.log
 node_modules/
+__pycache__/
+*.py[cod]
+.env
+data/
+deploy/
