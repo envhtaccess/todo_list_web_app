@@ -4,8 +4,11 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import secrets
+import threading
 import time
+from collections import defaultdict, deque
 from typing import Any
 
 
@@ -119,11 +122,51 @@ def decode_jwt(token: str, secret: str, *, now: int | None = None) -> dict[str, 
 
     exp = payload.get("exp")
     current_time = int(time.time()) if now is None else int(now)
-    if not isinstance(exp, (int, float)) or current_time >= exp:
+    if (
+        isinstance(exp, bool)
+        or not isinstance(exp, (int, float))
+        or not math.isfinite(exp)
+        or current_time >= exp
+    ):
         raise JWTError("Token expired")
+
+    iat = payload.get("iat")
+    if iat is not None and (isinstance(iat, bool) or not isinstance(iat, (int, float)) or not math.isfinite(iat)):
+        raise JWTError("Invalid issued-at claim")
+
+    jti = payload.get("jti")
+    if not isinstance(jti, str) or not jti.strip():
+        raise JWTError("Invalid token identifier")
 
     sub = payload.get("sub")
     if not isinstance(sub, str) or not sub.isdigit():
         raise JWTError("Invalid subject claim")
 
     return payload
+
+
+class AuthRateLimiter:
+    """Thread-safe sliding-window rate limiter for authentication endpoints."""
+
+    def __init__(self, max_attempts: int = 20, window_seconds: int = 60) -> None:
+        self.max_attempts = max_attempts
+        self.window_seconds = window_seconds
+        self._buckets: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def check(self, key: str, *, now: float | None = None) -> tuple[bool, int]:
+        """Return (allowed, retry_after_seconds) for a client key."""
+        current = time.monotonic() if now is None else now
+        cutoff = current - self.window_seconds
+
+        with self._lock:
+            bucket = self._buckets[key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+
+            if len(bucket) >= self.max_attempts:
+                retry_after = max(1, math.ceil(bucket[0] + self.window_seconds - current))
+                return False, retry_after
+
+            bucket.append(current)
+            return True, 0

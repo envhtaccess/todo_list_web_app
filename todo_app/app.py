@@ -4,13 +4,12 @@ import json
 import re
 from http import HTTPStatus
 from http.cookies import SimpleCookie
-from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 from todo_app.config import Settings
 from todo_app.db import Database, DuplicateUsernameError
-from todo_app.security import JWTError, decode_jwt, encode_jwt
+from todo_app.security import AuthRateLimiter, JWTError, decode_jwt, encode_jwt
 
 SESSION_COOKIE_NAME = "todo_session"
 MAX_BODY_BYTES = 16 * 1024
@@ -27,18 +26,26 @@ STATIC_MIME_TYPES = {
 
 
 class RequestError(Exception):
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.extra_headers = extra_headers or []
 
 
 class TodoApplication:
     """Framework-free WSGI application serving static assets and JWT-protected To-Do APIs."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, rate_limiter: AuthRateLimiter | None = None) -> None:
         self.settings = settings
         self.db = Database(settings.db_path)
+        self.rate_limiter = rate_limiter or AuthRateLimiter(max_attempts=20, window_seconds=60)
 
     def __call__(self, environ: dict[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         method = environ.get("REQUEST_METHOD", "GET").upper()
@@ -54,11 +61,11 @@ class TodoApplication:
         try:
             body_bytes = self._read_body(environ)
             status, extra_headers, payload_bytes, content_type = self._dispatch(
-                method, path, headers, body_bytes
+                environ, method, path, headers, body_bytes
             )
         except RequestError as exc:
             status = exc.status
-            extra_headers = []
+            extra_headers = exc.extra_headers
             content_type = "application/json; charset=utf-8"
             payload_bytes = json.dumps({"error": exc.message}, ensure_ascii=False).encode("utf-8")
         except Exception:
@@ -78,6 +85,8 @@ class TodoApplication:
         ]
         if path.startswith("/api/"):
             response_headers.append(("Cache-Control", "no-store"))
+        elif int(status) == HTTPStatus.OK:
+            response_headers.append(("Cache-Control", "no-cache"))
 
         start_response(status_line, response_headers)
         if method == "HEAD":
@@ -98,9 +107,18 @@ class TodoApplication:
         stream = environ.get("wsgi.input")
         if stream is None:
             return b""
-        return stream.read(length)
+        data = stream.read(length)
+        if len(data) != length:
+            raise RequestError(HTTPStatus.BAD_REQUEST, "Тело запроса передано не полностью")
+        return data
 
-    def _parse_json(self, body_bytes: bytes) -> dict[str, Any]:
+    def _parse_json(self, headers: dict[str, str], body_bytes: bytes) -> dict[str, Any]:
+        content_type = headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise RequestError(
+                HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                "Ожидался заголовок Content-Type: application/json",
+            )
         if not body_bytes:
             return {}
         try:
@@ -110,6 +128,38 @@ class TodoApplication:
         if not isinstance(parsed, dict):
             raise RequestError(HTTPStatus.BAD_REQUEST, "Ожидался JSON-объект")
         return parsed
+
+    def _verify_same_origin(self, headers: dict[str, str]) -> None:
+        host = headers.get("host", "").strip().lower()
+        origin = headers.get("origin", "").strip()
+        if origin:
+            parsed = urlparse(origin)
+            if not host or parsed.netloc.lower() != host:
+                raise RequestError(HTTPStatus.FORBIDDEN, "Запрос с другого источника запрещён")
+            return
+
+        referer = headers.get("referer", "").strip()
+        if referer and "authorization" not in headers:
+            parsed = urlparse(referer)
+            if not host or parsed.netloc.lower() != host:
+                raise RequestError(HTTPStatus.FORBIDDEN, "Запрос с другого источника запрещён")
+
+    def _client_ip(self, environ: dict[str, Any], headers: dict[str, str]) -> str:
+        if self.settings.trust_proxy:
+            forwarded = headers.get("x-forwarded-for", "").split(",")[0].strip()
+            if forwarded:
+                return forwarded
+        return str(environ.get("REMOTE_ADDR") or "unknown")
+
+    def _enforce_auth_rate_limit(self, environ: dict[str, Any], headers: dict[str, str]) -> None:
+        ip = self._client_ip(environ, headers)
+        allowed, retry_after = self.rate_limiter.check(ip)
+        if not allowed:
+            raise RequestError(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                "Слишком много попыток. Повторите позже.",
+                extra_headers=[("Retry-After", str(retry_after))],
+            )
 
     def _json_response(
         self,
@@ -164,6 +214,9 @@ class TodoApplication:
         except JWTError as exc:
             raise RequestError(HTTPStatus.UNAUTHORIZED, "Сессия недействительна или истекла") from exc
 
+        if self.db.is_token_revoked(claims["jti"]):
+            raise RequestError(HTTPStatus.UNAUTHORIZED, "Сессия завершена. Войдите снова")
+
         user = self.db.get_user_by_id(int(claims["sub"]))
         if user is None:
             raise RequestError(HTTPStatus.UNAUTHORIZED, "Пользователь не найден")
@@ -189,16 +242,21 @@ class TodoApplication:
 
     def _dispatch(
         self,
+        environ: dict[str, Any],
         method: str,
         path: str,
         headers: dict[str, str],
         body_bytes: bytes,
     ) -> tuple[int, list[tuple[str, str]], bytes, str]:
+        if path.startswith("/api/") and method in {"POST", "PATCH", "PUT", "DELETE"}:
+            self._verify_same_origin(headers)
+
         if path == "/api/health" and method == "GET":
             return self._json_response(HTTPStatus.OK, {"status": "ok"})
 
         if path == "/api/auth/register" and method == "POST":
-            payload = self._parse_json(body_bytes)
+            self._enforce_auth_rate_limit(environ, headers)
+            payload = self._parse_json(headers, body_bytes)
             username, password = self._validate_credentials(payload, is_register=True)
             try:
                 user = self.db.create_user(username, password)
@@ -219,7 +277,8 @@ class TodoApplication:
             )
 
         if path == "/api/auth/login" and method == "POST":
-            payload = self._parse_json(body_bytes)
+            self._enforce_auth_rate_limit(environ, headers)
+            payload = self._parse_json(headers, body_bytes)
             username, password = self._validate_credentials(payload, is_register=False)
             user = self.db.authenticate_user(username, password)
             if user is None:
@@ -239,6 +298,13 @@ class TodoApplication:
             )
 
         if path == "/api/auth/logout" and method == "POST":
+            token = self._extract_token(headers)
+            if token:
+                try:
+                    claims = decode_jwt(token, self.settings.jwt_secret)
+                    self.db.revoke_token(claims["jti"], int(claims["exp"]))
+                except JWTError:
+                    pass
             cookie = self._build_session_cookie("", max_age=0)
             return self._json_response(HTTPStatus.OK, {"ok": True}, extra_headers=[cookie])
 
@@ -252,7 +318,7 @@ class TodoApplication:
 
         if path == "/api/tasks" and method == "POST":
             user = self._require_user(headers)
-            payload = self._parse_json(body_bytes)
+            payload = self._parse_json(headers, body_bytes)
             raw_title = payload.get("title")
             title = raw_title.strip() if isinstance(raw_title, str) else ""
             if not title or len(title) > 240:
@@ -272,9 +338,11 @@ class TodoApplication:
 
             user = self._require_user(headers)
             if method == "PATCH":
-                payload = self._parse_json(body_bytes)
+                payload = self._parse_json(headers, body_bytes)
                 completed = payload.get("completed")
                 title = payload.get("title")
+                if completed is None and title is None:
+                    raise RequestError(HTTPStatus.BAD_REQUEST, "Укажите поля для обновления")
                 if completed is not None and not isinstance(completed, bool):
                     raise RequestError(HTTPStatus.BAD_REQUEST, "Поле completed должно быть булевым")
                 if title is not None:
@@ -299,11 +367,15 @@ class TodoApplication:
         if method not in {"GET", "HEAD"}:
             raise RequestError(HTTPStatus.METHOD_NOT_ALLOWED, "Метод не поддерживается")
 
+        if path == "/favicon.ico":
+            return HTTPStatus.NO_CONTENT, [], b"", "image/x-icon"
+
         return self._serve_static(path)
 
     def _serve_static(self, path: str) -> tuple[int, list[tuple[str, str]], bytes, str]:
-        rel = "index.html" if path == "/" else path.lstrip("/")
-        if rel not in {"index.html"} and not rel.startswith(("css/", "js/")):
+        decoded = unquote(path)
+        rel = "index.html" if decoded in {"", "/"} else decoded.lstrip("/")
+        if rel != "index.html" and not rel.startswith(("css/", "js/")):
             raise RequestError(HTTPStatus.NOT_FOUND, "Файл не найден")
 
         target = (self.settings.static_dir / rel).resolve()

@@ -60,8 +60,33 @@ class Database:
 
                 CREATE INDEX IF NOT EXISTS idx_tasks_user_created
                     ON tasks(user_id, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS revoked_tokens (
+                    jti TEXT PRIMARY KEY,
+                    exp INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp
+                    ON revoked_tokens(exp);
                 """
             )
+
+    def revoke_token(self, jti: str, exp: int) -> None:
+        now = int(time.time())
+        with self._connect() as conn:
+            conn.execute("DELETE FROM revoked_tokens WHERE exp <= ?", (now,))
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_tokens (jti, exp) VALUES (?, ?)",
+                (jti, int(exp)),
+            )
+
+    def is_token_revoked(self, jti: str) -> bool:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM revoked_tokens WHERE jti = ? LIMIT 1",
+                (jti,),
+            ).fetchone()
+        return row is not None
 
     def create_user(self, username: str, password: str) -> dict:
         now_ms = int(time.time() * 1000)

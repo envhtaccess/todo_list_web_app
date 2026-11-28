@@ -63,6 +63,7 @@ class Settings:
     jwt_ttl_seconds: int
     cookie_secure: bool
     static_dir: Path
+    trust_proxy: bool = False
 
 
 def load_settings(
@@ -81,6 +82,8 @@ def load_settings(
 
     resolved_host = host or get("TODO_HOST", "127.0.0.1")
     resolved_port = port if port is not None else int(get("TODO_PORT", "8000"))
+    if not (0 <= resolved_port <= 65535):
+        raise ValueError("TODO_PORT должен быть в диапазоне 0..65535")
 
     raw_db = str(db_path) if db_path is not None else get("TODO_DB_PATH", str(BASE_DIR / "data" / "todo.db"))
     resolved_db = Path(raw_db)
@@ -89,7 +92,10 @@ def load_settings(
 
     jwt_secret = _resolve_jwt_secret(env_values, resolved_db)
     jwt_ttl = int(get("TODO_JWT_TTL", str(7 * 24 * 3600)))
+    if jwt_ttl <= 0:
+        raise ValueError("TODO_JWT_TTL должен быть положительным числом")
     cookie_secure = _parse_bool(os.environ.get("TODO_COOKIE_SECURE") or env_values.get("TODO_COOKIE_SECURE"), False)
+    trust_proxy = _parse_bool(os.environ.get("TODO_TRUST_PROXY") or env_values.get("TODO_TRUST_PROXY"), False)
 
     return Settings(
         host=resolved_host,
@@ -99,4 +105,5 @@ def load_settings(
         jwt_ttl_seconds=jwt_ttl,
         cookie_secure=cookie_secure,
         static_dir=BASE_DIR,
+        trust_proxy=trust_proxy,
     )

@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
-from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
+import threading
+import webbrowser
 from socketserver import ThreadingMixIn
+from wsgiref.simple_server import WSGIRequestHandler, WSGIServer
 
 from todo_app.app import TodoApplication
 from todo_app.config import load_settings
@@ -17,6 +19,9 @@ class ThreadingWSGIServer(ThreadingMixIn, WSGIServer):
 
 
 class QuietWSGIHandler(WSGIRequestHandler):
+    server_version = "TodoServer/1.0"
+    sys_version = ""
+
     def log_message(self, format: str, *args: object) -> None:
         super().log_message(format, *args)
 
@@ -50,6 +55,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=None, help="Порт сервера (по умолчанию из .env или 8000)")
     parser.add_argument("--db", default=None, help="Путь к файлу SQLite (по умолчанию data/todo.db)")
     parser.add_argument("--env-file", default=None, help="Путь к файлу конфигурации .env")
+    parser.add_argument("--open", action="store_true", help="Автоматически открыть главную страницу в браузере")
     return parser.parse_args()
 
 
@@ -64,8 +70,11 @@ def main() -> None:
 
     with ThreadingWSGIServer((settings.host, settings.port), QuietWSGIHandler) as httpd:
         httpd.set_app(app)
-        print(f"Сервер «Список задач» запущен: http://{settings.host}:{settings.port}")
+        url = f"http://{settings.host}:{settings.port}/"
+        print(f"Сервер «Список задач» запущен: {url}")
         print(f"База данных SQLite: {settings.db_path}")
+        if args.open:
+            threading.Timer(0.3, lambda: webbrowser.open(url)).start()
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

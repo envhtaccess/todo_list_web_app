@@ -13,7 +13,7 @@ from wsgiref.simple_server import WSGIRequestHandler, make_server
 
 from todo_app.app import TodoApplication
 from todo_app.config import Settings
-from todo_app.security import JWTError, decode_jwt, encode_jwt, hash_password, verify_password
+from todo_app.security import AuthRateLimiter, JWTError, decode_jwt, encode_jwt, hash_password, verify_password
 
 
 class _SilentHandler(WSGIRequestHandler):
@@ -48,6 +48,15 @@ class SecurityTests(unittest.TestCase):
         tampered = f"{header}.{payload[:-2]}AA.{sig}"
         with self.assertRaises(JWTError):
             decode_jwt(tampered, secret, now=1_700_000_100)
+
+    def test_rate_limiter_enforces_window_and_recovers(self) -> None:
+        limiter = AuthRateLimiter(max_attempts=2, window_seconds=60)
+        self.assertEqual(limiter.check("1.2.3.4", now=100.0), (True, 0))
+        self.assertEqual(limiter.check("1.2.3.4", now=101.0), (True, 0))
+        allowed, retry_after = limiter.check("1.2.3.4", now=102.0)
+        self.assertFalse(allowed)
+        self.assertEqual(retry_after, 58)
+        self.assertEqual(limiter.check("1.2.3.4", now=161.0), (True, 0))
 
 
 class ServerIntegrationTests(unittest.TestCase):
@@ -174,10 +183,17 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(me["user"]["username"], "alice")
 
-        # Logout invalidates cookie session in browser client
+        # Logout revokes both cookie session AND Bearer JWT server-side
         status, _ = self._request(alice, "POST", "/api/auth/logout", {})
         self.assertEqual(status, 200)
         status, _ = self._request(alice, "GET", "/api/auth/me")
+        self.assertEqual(status, 401)
+        status, _ = self._request(
+            bearer_client,
+            "GET",
+            "/api/auth/me",
+            headers={"Authorization": f"Bearer {reg_alice['token']}"},
+        )
         self.assertEqual(status, 401)
 
         # Login restores session and remaining task
@@ -187,6 +203,41 @@ class ServerIntegrationTests(unittest.TestCase):
         self.assertEqual(status, 200)
         status, alice_list = self._request(alice, "GET", "/api/tasks")
         self.assertEqual([t["id"] for t in alice_list["tasks"]], [t2["task"]["id"]])
+
+    def test_csrf_origin_content_type_and_empty_patch_rejected(self) -> None:
+        client = self._make_client()
+        status, reg = self._request(
+            client, "POST", "/api/auth/register", {"username": "carol", "password": "password123"}
+        )
+        self.assertEqual(status, 201)
+        status, created = self._request(client, "POST", "/api/tasks", {"title": "Задача"})
+        self.assertEqual(status, 201)
+
+        # Cross-origin mutation rejected
+        status, _ = self._request(
+            client,
+            "POST",
+            "/api/tasks",
+            {"title": "CSRF"},
+            headers={"Origin": "https://evil.example"},
+        )
+        self.assertEqual(status, 403)
+
+        # Wrong Content-Type rejected
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/tasks",
+            data=b"title=test",
+            headers={"Content-Type": "text/plain"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            client.open(req)
+        self.assertEqual(ctx.exception.code, 415)
+        ctx.exception.close()
+
+        # Empty PATCH body rejected
+        status, _ = self._request(client, "PATCH", f"/api/tasks/{created['task']['id']}", {})
+        self.assertEqual(status, 400)
 
     def test_static_whitelist_blocks_sensitive_files(self) -> None:
         client = self._make_client()
@@ -200,7 +251,18 @@ class ServerIntegrationTests(unittest.TestCase):
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/", method="GET")
         with client.open(req) as resp:
             self.assertEqual(resp.status, 200)
-            self.assertIn("Список задач", resp.read().decode("utf-8"))
+            body = resp.read().decode("utf-8")
+            self.assertIn("Список задач", body)
+            self.assertNotIn("Сессия JWT", body)
+
+        # Empty PATH_INFO also serves index.html cleanly
+        captured: list[str] = []
+        raw_chunks = self.app(
+            {"REQUEST_METHOD": "GET", "PATH_INFO": ""},
+            lambda status, headers: captured.append(status),
+        )
+        self.assertTrue(captured[0].startswith("200 "))
+        self.assertIn("Список задач", b"".join(raw_chunks).decode("utf-8"))
 
 
 if __name__ == "__main__":

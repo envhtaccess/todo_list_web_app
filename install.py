@@ -7,6 +7,7 @@ import argparse
 import getpass
 import os
 import platform
+import re
 import secrets
 import shutil
 import subprocess
@@ -15,6 +16,9 @@ from pathlib import Path
 
 from todo_app.config import BASE_DIR
 from todo_app.db import Database
+
+DOMAIN_PATTERN = re.compile(r"^[a-zA-Z0-9.-]{1,253}$")
+USER_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 
 
 def parse_args() -> argparse.Namespace:
@@ -152,6 +156,13 @@ def install_systemd_unit(systemd_path: Path) -> None:
 def main() -> None:
     ensure_python_version()
     args = parse_args()
+
+    if not (1 <= args.port <= 65535):
+        raise SystemExit("Порт должен быть в диапазоне 1..65535.")
+    if not DOMAIN_PATTERN.match(args.domain):
+        raise SystemExit("Некорректное имя домена для Nginx.")
+    if not USER_PATTERN.match(args.service_user):
+        raise SystemExit("Некорректное имя пользователя для systemd.")
 
     data_dir = BASE_DIR / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
