@@ -291,7 +291,7 @@ body {
 
 /* Task list */
 .tasks-section {
-  min-height: 160px;
+  background-color: var(--bg-surface);
 }
 
 .task-list {
@@ -516,12 +516,17 @@ body {
     flex-direction: column;
   }
 
+  .composer-input {
+    flex: 0 0 auto;
+    width: 100%;
+  }
+
   .composer-submit {
     width: 100%;
   }
 
   .controls-bar {
-    padding-bottom: 4px;
+    padding-bottom: 0;
   }
 
   .filter-tabs {
@@ -531,8 +536,12 @@ body {
   }
 
   .clear-completed-btn {
-    margin-bottom: 8px;
-    padding-left: 0;
+    width: 100%;
+    text-align: left;
+    margin-bottom: 10px;
+    padding: 8px 0 4px;
+    border-top: 1px solid var(--border-subtle);
+    border-radius: 0;
   }
 }
 
