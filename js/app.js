@@ -1,15 +1,30 @@
 (function () {
   'use strict';
 
+  const isLocalFile = window.location.protocol === 'file:';
   const { createTodoStore, STORAGE_KEY } = window.TodoStore;
-  const store = createTodoStore();
+  const localStore = createTodoStore();
 
   let activeFilter = 'all';
+  let authMode = 'login';
+  let currentUser = null;
+  let serverTasks = [];
   let lastAddedId = null;
 
   const elements = {
     date: document.getElementById('current-date'),
     progress: document.getElementById('task-progress'),
+    accountBar: document.getElementById('account-bar'),
+    accountName: document.getElementById('account-name'),
+    logoutBtn: document.getElementById('logout-btn'),
+    authSection: document.getElementById('auth-section'),
+    authTabs: Array.from(document.querySelectorAll('.auth-tab')),
+    authForm: document.getElementById('auth-form'),
+    authUsername: document.getElementById('auth-username'),
+    authPassword: document.getElementById('auth-password'),
+    authError: document.getElementById('auth-error'),
+    authSubmit: document.getElementById('auth-submit'),
+    workspaceView: document.getElementById('workspace-view'),
     form: document.getElementById('task-form'),
     input: document.getElementById('task-input'),
     error: document.getElementById('composer-error'),
@@ -24,6 +39,7 @@
     emptyState: document.getElementById('empty-state'),
     emptyTitle: document.getElementById('empty-title'),
     emptySubtitle: document.getElementById('empty-subtitle'),
+    footerStatus: document.getElementById('footer-status'),
   };
 
   const EMPTY_MESSAGES = {
@@ -41,9 +57,31 @@
     },
   };
 
-  /**
-   * Render today's date in Russian in the header.
-   */
+  async function apiRequest(url, options = {}) {
+    const response = await fetch(url, {
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+      },
+      ...options,
+    });
+
+    let data = {};
+    try {
+      data = await response.json();
+    } catch {
+      data = {};
+    }
+
+    if (!response.ok) {
+      const error = new Error(data.error || 'Ошибка запроса к серверу');
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  }
+
   function renderDate() {
     const now = new Date();
     const isoDate = [
@@ -65,10 +103,6 @@
     }
   }
 
-  /**
-   * Create the SVG checkmark element for a task checkbox.
-   * @returns {SVGSVGElement}
-   */
   function createCheckmarkIcon() {
     const svgNS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNS, 'svg');
@@ -82,10 +116,6 @@
     return svg;
   }
 
-  /**
-   * Create the SVG delete icon element.
-   * @returns {SVGSVGElement}
-   */
   function createDeleteIcon() {
     const svgNS = 'http://www.w3.org/2000/svg';
     const svg = document.createElementNS(svgNS, 'svg');
@@ -104,11 +134,6 @@
     return svg;
   }
 
-  /**
-   * Build a DOM node for a single task item.
-   * @param {{ id: string, title: string, completed: boolean }} task
-   * @returns {HTMLLIElement}
-   */
   function createTaskElement(task) {
     const item = document.createElement('li');
     item.className = 'task-item';
@@ -160,27 +185,66 @@
     return item;
   }
 
-  /**
-   * Show or clear inline validation feedback in the composer.
-   * @param {string} message
-   */
   function setValidationMessage(message) {
     elements.error.textContent = message;
     elements.input.classList.toggle('has-error', Boolean(message));
   }
 
-  /**
-   * Render counts, filter buttons, tasks, and empty states.
-   */
+  function setAuthMode(mode) {
+    authMode = mode;
+    elements.authError.textContent = '';
+    elements.authTabs.forEach((tab) => {
+      const isSelected = tab.dataset.authMode === mode;
+      tab.classList.toggle('is-active', isSelected);
+      tab.setAttribute('aria-selected', String(isSelected));
+    });
+    elements.authPassword.setAttribute(
+      'autocomplete',
+      mode === 'register' ? 'new-password' : 'current-password'
+    );
+    elements.authSubmit.textContent = mode === 'register' ? 'Создать аккаунт' : 'Войти';
+  }
+
+  function getActiveTasks() {
+    if (isLocalFile) {
+      return localStore.getTasks('all');
+    }
+    return serverTasks;
+  }
+
   function render() {
-    const counts = store.getCounts();
-    const visibleTasks = store.getTasks(activeFilter);
+    const authenticated = isLocalFile || Boolean(currentUser);
+    elements.authSection.hidden = authenticated;
+    elements.workspaceView.hidden = !authenticated;
+    elements.progress.hidden = !authenticated;
+    elements.accountBar.hidden = isLocalFile || !currentUser;
+
+    if (currentUser) {
+      elements.accountName.textContent = `@${currentUser.username}`;
+    }
+
+    if (!authenticated) {
+      return;
+    }
+
+    const allTasks = getActiveTasks();
+    const completedCount = allTasks.reduce((acc, task) => acc + (task.completed ? 1 : 0), 0);
+    const counts = {
+      all: allTasks.length,
+      active: allTasks.length - completedCount,
+      completed: completedCount,
+    };
+
+    const visibleTasks = allTasks.filter((task) => {
+      if (activeFilter === 'active') return !task.completed;
+      if (activeFilter === 'completed') return task.completed;
+      return true;
+    });
 
     elements.progress.textContent = `${counts.completed} из ${counts.all} выполнено`;
     elements.countNodes.all.textContent = String(counts.all);
     elements.countNodes.active.textContent = String(counts.active);
     elements.countNodes.completed.textContent = String(counts.completed);
-
     elements.clearCompletedBtn.hidden = counts.completed === 0;
 
     elements.filterTabs.forEach((tab) => {
@@ -206,7 +270,75 @@
     }
   }
 
-  function handleFormSubmit(event) {
+  function handleSessionExpired() {
+    currentUser = null;
+    serverTasks = [];
+    setAuthMode('login');
+    elements.authError.textContent = 'Сессия истекла. Войдите снова.';
+    render();
+  }
+
+  async function loadServerSession() {
+    try {
+      const meData = await apiRequest('/api/auth/me');
+      currentUser = meData.user;
+      const tasksData = await apiRequest('/api/tasks');
+      serverTasks = tasksData.tasks || [];
+    } catch {
+      currentUser = null;
+      serverTasks = [];
+    }
+    render();
+  }
+
+  async function handleAuthSubmit(event) {
+    event.preventDefault();
+    const username = elements.authUsername.value.trim();
+    const password = elements.authPassword.value;
+
+    if (!username || !password) {
+      elements.authError.textContent = 'Заполните логин и пароль.';
+      return;
+    }
+
+    elements.authError.textContent = '';
+    elements.authSubmit.disabled = true;
+
+    const endpoint = authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
+    try {
+      const data = await apiRequest(endpoint, {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      });
+      currentUser = data.user;
+      elements.authPassword.value = '';
+      const tasksData = await apiRequest('/api/tasks');
+      serverTasks = tasksData.tasks || [];
+      activeFilter = 'all';
+      render();
+      elements.input.focus();
+    } catch (err) {
+      elements.authError.textContent = err.message;
+    } finally {
+      elements.authSubmit.disabled = false;
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await apiRequest('/api/auth/logout', { method: 'POST', body: '{}' });
+    } catch {
+      // Ignore network errors during logout cleanup
+    }
+    currentUser = null;
+    serverTasks = [];
+    activeFilter = 'all';
+    setAuthMode('login');
+    render();
+    elements.authUsername.focus();
+  }
+
+  async function handleFormSubmit(event) {
     event.preventDefault();
     const rawValue = elements.input.value;
     if (!rawValue.trim()) {
@@ -215,9 +347,26 @@
       return;
     }
 
-    const created = store.addTask(rawValue);
-    if (created) {
-      lastAddedId = created.id;
+    if (isLocalFile) {
+      const created = localStore.addTask(rawValue);
+      if (created) {
+        lastAddedId = created.id;
+        elements.input.value = '';
+        setValidationMessage('');
+        if (activeFilter === 'completed') activeFilter = 'all';
+        render();
+        elements.input.focus();
+      }
+      return;
+    }
+
+    try {
+      const data = await apiRequest('/api/tasks', {
+        method: 'POST',
+        body: JSON.stringify({ title: rawValue.trim() }),
+      });
+      lastAddedId = data.task.id;
+      serverTasks = [data.task, ...serverTasks];
       elements.input.value = '';
       setValidationMessage('');
       if (activeFilter === 'completed') {
@@ -225,40 +374,69 @@
       }
       render();
       elements.input.focus();
+    } catch (err) {
+      if (err.status === 401) {
+        handleSessionExpired();
+      } else {
+        setValidationMessage(err.message);
+      }
     }
   }
 
-  function handleTaskListChange(event) {
+  async function handleTaskListChange(event) {
     const checkbox = event.target.closest('.task-checkbox');
-    if (!checkbox) {
-      return;
-    }
+    if (!checkbox) return;
     const item = checkbox.closest('.task-item');
-    if (!item) {
+    if (!item) return;
+
+    const id = item.dataset.id;
+    if (isLocalFile) {
+      localStore.toggleTask(id);
+      render();
       return;
     }
-    store.toggleTask(item.dataset.id);
-    render();
+
+    const existing = serverTasks.find((t) => t.id === id);
+    if (!existing) return;
+
+    try {
+      const data = await apiRequest(`/api/tasks/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ completed: !existing.completed }),
+      });
+      serverTasks = serverTasks.map((t) => (t.id === id ? data.task : t));
+      render();
+    } catch (err) {
+      if (err.status === 401) handleSessionExpired();
+      else render();
+    }
   }
 
-  function handleTaskListClick(event) {
+  async function handleTaskListClick(event) {
     const deleteBtn = event.target.closest('.task-delete');
-    if (!deleteBtn) {
-      return;
-    }
+    if (!deleteBtn) return;
     const item = deleteBtn.closest('.task-item');
-    if (!item) {
+    if (!item) return;
+
+    const id = item.dataset.id;
+    if (isLocalFile) {
+      localStore.deleteTask(id);
+      render();
       return;
     }
-    store.deleteTask(item.dataset.id);
-    render();
+
+    try {
+      await apiRequest(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      serverTasks = serverTasks.filter((t) => t.id !== id);
+      render();
+    } catch (err) {
+      if (err.status === 401) handleSessionExpired();
+    }
   }
 
   function handleFilterClick(event) {
     const tab = event.target.closest('.filter-tab');
-    if (!tab) {
-      return;
-    }
+    if (!tab) return;
     const nextFilter = tab.dataset.filter;
     if (nextFilter && nextFilter !== activeFilter) {
       activeFilter = nextFilter;
@@ -266,12 +444,29 @@
     }
   }
 
-  function handleClearCompleted() {
-    store.clearCompleted();
-    render();
+  async function handleClearCompleted() {
+    if (isLocalFile) {
+      localStore.clearCompleted();
+      render();
+      return;
+    }
+
+    try {
+      await apiRequest('/api/tasks/completed', { method: 'DELETE' });
+      serverTasks = serverTasks.filter((t) => !t.completed);
+      render();
+    } catch (err) {
+      if (err.status === 401) handleSessionExpired();
+    }
   }
 
   function bindEvents() {
+    elements.authTabs.forEach((tab) => {
+      tab.addEventListener('click', () => setAuthMode(tab.dataset.authMode));
+    });
+    elements.authForm.addEventListener('submit', handleAuthSubmit);
+    elements.logoutBtn.addEventListener('click', handleLogout);
+
     elements.form.addEventListener('submit', handleFormSubmit);
     elements.input.addEventListener('input', () => {
       if (elements.error.textContent) {
@@ -288,15 +483,25 @@
 
     elements.clearCompletedBtn.addEventListener('click', handleClearCompleted);
 
-    window.addEventListener('storage', (event) => {
-      if (event.key === STORAGE_KEY) {
-        store.reload();
-        render();
-      }
-    });
+    if (isLocalFile) {
+      window.addEventListener('storage', (event) => {
+        if (event.key === STORAGE_KEY) {
+          localStore.reload();
+          render();
+        }
+      });
+    }
   }
 
   renderDate();
   bindEvents();
-  render();
+
+  if (isLocalFile) {
+    elements.footerStatus.textContent = 'Сохраняется локально в браузере';
+    render();
+  } else {
+    elements.footerStatus.textContent = 'Сессия JWT · Данные сохраняются на сервере';
+    setAuthMode('login');
+    loadServerSession();
+  }
 })();
