@@ -10,6 +10,7 @@
   let currentUser = null;
   let serverTasks = [];
   let lastAddedId = null;
+  let isSubmittingTask = false;
 
   const elements = {
     date: document.getElementById('current-date'),
@@ -27,6 +28,7 @@
     workspaceView: document.getElementById('workspace-view'),
     form: document.getElementById('task-form'),
     input: document.getElementById('task-input'),
+    submitBtn: document.querySelector('#task-form .composer-submit'),
     error: document.getElementById('composer-error'),
     filterTabs: Array.from(document.querySelectorAll('.filter-tab')),
     countNodes: {
@@ -39,7 +41,6 @@
     emptyState: document.getElementById('empty-state'),
     emptyTitle: document.getElementById('empty-title'),
     emptySubtitle: document.getElementById('empty-subtitle'),
-    footerStatus: document.getElementById('footer-status'),
   };
 
   const EMPTY_MESSAGES = {
@@ -279,16 +280,23 @@
   }
 
   async function loadServerSession() {
+    let loadError = '';
     try {
       const meData = await apiRequest('/api/auth/me');
       currentUser = meData.user;
       const tasksData = await apiRequest('/api/tasks');
       serverTasks = tasksData.tasks || [];
-    } catch {
+    } catch (err) {
       currentUser = null;
       serverTasks = [];
+      if (err.status !== 401) {
+        loadError = 'Не удалось связаться с сервером. Попробуйте обновить страницу.';
+      }
     }
     render();
+    if (loadError) {
+      elements.authError.textContent = loadError;
+    }
   }
 
   async function handleAuthSubmit(event) {
@@ -340,6 +348,9 @@
 
   async function handleFormSubmit(event) {
     event.preventDefault();
+    if (isSubmittingTask) {
+      return;
+    }
     const rawValue = elements.input.value;
     if (!rawValue.trim()) {
       setValidationMessage('Введите текст задачи перед добавлением.');
@@ -360,6 +371,8 @@
       return;
     }
 
+    isSubmittingTask = true;
+    elements.submitBtn.disabled = true;
     try {
       const data = await apiRequest('/api/tasks', {
         method: 'POST',
@@ -380,6 +393,9 @@
       } else {
         setValidationMessage(err.message);
       }
+    } finally {
+      isSubmittingTask = false;
+      elements.submitBtn.disabled = false;
     }
   }
 
@@ -405,10 +421,15 @@
         body: JSON.stringify({ completed: !existing.completed }),
       });
       serverTasks = serverTasks.map((t) => (t.id === id ? data.task : t));
+      setValidationMessage('');
       render();
     } catch (err) {
-      if (err.status === 401) handleSessionExpired();
-      else render();
+      if (err.status === 401) {
+        handleSessionExpired();
+      } else {
+        setValidationMessage(err.message);
+        render();
+      }
     }
   }
 
@@ -428,9 +449,14 @@
     try {
       await apiRequest(`/api/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
       serverTasks = serverTasks.filter((t) => t.id !== id);
+      setValidationMessage('');
       render();
     } catch (err) {
-      if (err.status === 401) handleSessionExpired();
+      if (err.status === 401) {
+        handleSessionExpired();
+      } else {
+        setValidationMessage(err.message);
+      }
     }
   }
 
@@ -454,9 +480,14 @@
     try {
       await apiRequest('/api/tasks/completed', { method: 'DELETE' });
       serverTasks = serverTasks.filter((t) => !t.completed);
+      setValidationMessage('');
       render();
     } catch (err) {
-      if (err.status === 401) handleSessionExpired();
+      if (err.status === 401) {
+        handleSessionExpired();
+      } else {
+        setValidationMessage(err.message);
+      }
     }
   }
 
@@ -497,10 +528,8 @@
   bindEvents();
 
   if (isLocalFile) {
-    elements.footerStatus.textContent = 'Сохраняется локально в браузере';
     render();
   } else {
-    elements.footerStatus.textContent = 'Сессия JWT · Данные сохраняются на сервере';
     setAuthMode('login');
     loadServerSession();
   }
