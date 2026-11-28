@@ -28,8 +28,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1", help="Адрес привязки сервера (по умолчанию 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Порт сервера (по умолчанию 8000)")
     parser.add_argument("--domain", default="todo.example.com", help="Домен для шаблона Nginx")
-    parser.add_argument("--service-user", default=getpass.getuser(), help="Пользователь Linux для systemd-сервиса")
-    parser.add_argument("--secure-cookies", action="store_true", help="Включить флаг Secure для JWT-cookie (для HTTPS)")
+    parser.add_argument(
+        "--service-user",
+        default=os.environ.get("SUDO_USER") or getpass.getuser(),
+        help="Пользователь Linux для systemd-сервиса",
+    )
+    parser.add_argument(
+        "--secure-cookies",
+        dest="secure_cookies",
+        action="store_true",
+        default=True,
+        help="Включить флаг Secure для JWT-cookie (по умолчанию)",
+    )
+    parser.add_argument(
+        "--insecure-cookies",
+        dest="secure_cookies",
+        action="store_false",
+        help="Отключить Secure для локального HTTP (небезопасно для публикации)",
+    )
+    parser.add_argument(
+        "--https",
+        action="store_true",
+        help="Сгенерировать HTTPS-конфигурацию Nginx после получения TLS-сертификата",
+    )
     parser.add_argument("--force-env", action="store_true", help="Пересоздать .env (включая новый TODO_JWT_SECRET)")
     parser.add_argument(
         "--install-systemd",
@@ -84,6 +105,7 @@ def generate_deploy_configs(
     port: int,
     domain: str,
     service_user: str,
+    https: bool = False,
 ) -> tuple[Path, Path]:
     deploy_dir.mkdir(parents=True, exist_ok=True)
     python_exec = Path(sys.executable).resolve()
@@ -114,11 +136,26 @@ def generate_deploy_configs(
     systemd_path.write_text(systemd_unit, encoding="utf-8")
 
     nginx_path = deploy_dir / "nginx.conf"
-    nginx_conf = "\n".join(
-        [
+    if https:
+        nginx_servers = [
             "server {",
             "    listen 80;",
             f"    server_name {domain};",
+            "",
+            "    location ^~ /.well-known/acme-challenge/ {",
+            "        root /var/www/certbot;",
+            "    }",
+            "",
+            f"    location / {{ return 301 https://{domain}$request_uri; }}",
+            "}",
+            "",
+            "server {",
+            "    listen 443 ssl;",
+            f"    server_name {domain};",
+            f"    ssl_certificate /etc/letsencrypt/live/{domain}/fullchain.pem;",
+            f"    ssl_certificate_key /etc/letsencrypt/live/{domain}/privkey.pem;",
+            "    ssl_protocols TLSv1.2 TLSv1.3;",
+            "    add_header Strict-Transport-Security \"max-age=31536000\" always;",
             "",
             "    client_max_body_size 1m;",
             "",
@@ -133,7 +170,21 @@ def generate_deploy_configs(
             "}",
             "",
         ]
-    )
+    else:
+        nginx_servers = [
+            "server {",
+            "    listen 80;",
+            f"    server_name {domain};",
+            "",
+            "    location ^~ /.well-known/acme-challenge/ {",
+            "        root /var/www/certbot;",
+            "    }",
+            "",
+            "    location / { return 404; }",
+            "}",
+            "",
+        ]
+    nginx_conf = "\n".join(nginx_servers)
     nginx_path.write_text(nginx_conf, encoding="utf-8")
     return systemd_path, nginx_path
 
@@ -163,6 +214,13 @@ def main() -> None:
         raise SystemExit("Некорректное имя домена для Nginx.")
     if not USER_PATTERN.match(args.service_user):
         raise SystemExit("Некорректное имя пользователя для systemd.")
+    if args.https:
+        cert_dir = Path("/etc/letsencrypt/live") / args.domain
+        if not (cert_dir / "fullchain.pem").is_file() or not (cert_dir / "privkey.pem").is_file():
+            raise SystemExit(
+                f"TLS-сертификат не найден в {cert_dir}. Сначала получите сертификат Certbot, "
+                "затем запустите установщик с --https."
+            )
 
     data_dir = BASE_DIR / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -183,6 +241,7 @@ def main() -> None:
         port=args.port,
         domain=args.domain,
         service_user=args.service_user,
+        https=args.https,
     )
 
     print("Установка завершена:")

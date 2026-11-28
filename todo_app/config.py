@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import secrets
 from dataclasses import dataclass
@@ -54,6 +55,16 @@ def _parse_bool(raw: str | None, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip("[]").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str
@@ -94,7 +105,11 @@ def load_settings(
     jwt_ttl = int(get("TODO_JWT_TTL", str(7 * 24 * 3600)))
     if jwt_ttl <= 0:
         raise ValueError("TODO_JWT_TTL должен быть положительным числом")
-    cookie_secure = _parse_bool(os.environ.get("TODO_COOKIE_SECURE") or env_values.get("TODO_COOKIE_SECURE"), False)
+    cookie_secure_default = not _is_loopback_host(resolved_host)
+    cookie_secure = _parse_bool(
+        os.environ.get("TODO_COOKIE_SECURE") or env_values.get("TODO_COOKIE_SECURE"),
+        cookie_secure_default,
+    )
     trust_proxy = _parse_bool(os.environ.get("TODO_TRUST_PROXY") or env_values.get("TODO_TRUST_PROXY"), False)
 
     return Settings(

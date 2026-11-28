@@ -13,29 +13,47 @@
 
 ## Установка и запуск на сервере
 
-1. Подготовьте конфигурацию (`.env` со сгенерированным `TODO_JWT_SECRET`), базу данных SQLite и шаблоны `systemd` / `Nginx`:
+Для публикации используйте HTTPS: установщик по умолчанию включает `Secure` для JWT-cookie, а HTTP-конфигурация до настройки сертификата не отдаёт приложение.
+
+1. Направьте DNS домена на сервер и откройте входящие порты 80 и 443. Подготовьте конфигурацию и базу от имени пользователя, под которым будет работать приложение:
 
 ```bash
-python install.py
+python3 install.py --domain todo.example.com
 ```
 
-Для установки на Linux-сервере с автозапуском через `systemd` и доменом для Nginx:
+2. Установите Nginx и Certbot, затем подключите и включите сгенерированный HTTP-шаблон (`deploy/nginx.conf`). Он отдаёт только путь ACME challenge:
 
 ```bash
-sudo python3 install.py --domain todo.example.com --secure-cookies --install-systemd
+sudo cp deploy/nginx.conf /etc/nginx/sites-available/todo-list
+sudo ln -s /etc/nginx/sites-available/todo-list /etc/nginx/sites-enabled/todo-list
+sudo nginx -t
+sudo systemctl reload nginx
 ```
 
-2. Запустите сервер:
+Создайте каталог challenge и получите сертификат через webroot:
 
 ```bash
-python server.py
+sudo mkdir -p /var/www/certbot/.well-known/acme-challenge
+sudo certbot certonly --webroot -w /var/www/certbot -d todo.example.com
 ```
 
-Или через WSGI-сервер (например, Gunicorn):
+3. После получения сертификата сгенерируйте HTTPS-конфигурацию. Выполняйте `sudo` из shell пользователя приложения (не входя в root-shell), чтобы сервис запускался от этого пользователя:
 
 ```bash
-gunicorn --workers 2 --bind 127.0.0.1:8000 server:application
+sudo python3 install.py --domain todo.example.com --https --install-systemd
 ```
+
+Обновите конфигурацию Nginx, проверьте её и перезагрузите Nginx:
+
+```bash
+sudo cp deploy/nginx.conf /etc/nginx/sites-available/todo-list
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+HTTP перенаправляет на HTTPS, кроме пути ACME challenge, необходимого для автоматического продления сертификата. Не включайте `--insecure-cookies` для публичного сайта.
+
+Для локальной разработки на loopback-адресе запустите `python3 server.py`; без production `.env` Secure-cookie автоматически отключён только для loopback-хоста. При первоначальном локальном создании `.env` используйте `python3 install.py --insecure-cookies`.
 
 ## Тесты
 
